@@ -1,0 +1,126 @@
+name: Milestone Master Test Automation
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        default: qa3
+        type: choice
+        options:
+          - qa3
+          - qa
+          - prod
+      tags:
+        description: Optional Cucumber tag expression override
+        required: false
+        default: ""
+  repository_dispatch:
+    types:
+      - milestone-master-deployed
+
+jobs:
+  test:
+    name: Run ${{ inputs.environment || github.event.client_payload.environment || 'qa3' }} tests
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || github.event.client_payload.environment || 'qa3' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+
+      - name: Select test profile
+        id: profile
+        shell: bash
+        run: |
+          ENVIRONMENT="${{ inputs.environment || github.event.client_payload.environment || 'qa3' }}"
+          case "$ENVIRONMENT" in
+            qa3)
+              echo "profile=qa3-functional" >> "$GITHUB_OUTPUT"
+              echo "groups=functional | smoke" >> "$GITHUB_OUTPUT"
+              echo "tags=@functional or @smoke" >> "$GITHUB_OUTPUT"
+              ;;
+            qa)
+              echo "profile=qa-regression" >> "$GITHUB_OUTPUT"
+              echo "groups=regression | smoke" >> "$GITHUB_OUTPUT"
+              echo "tags=@regression or @smoke" >> "$GITHUB_OUTPUT"
+              ;;
+            prod)
+              echo "profile=prod-smoke" >> "$GITHUB_OUTPUT"
+              echo "groups=smoke" >> "$GITHUB_OUTPUT"
+              echo "tags=@smoke" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unsupported environment: $ENVIRONMENT" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Install Playwright browsers
+        run: mvn -B exec:java -e -Dexec.classpathScope=test -Dexec.mainClass=com.microsoft.playwright.CLI -Dexec.args="install --with-deps chromium"
+
+      - name: Run tests
+        env:
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          SMOKE_USER_EMAIL: ${{ secrets.SMOKE_USER_EMAIL }}
+          SMOKE_USER_PASSWORD: ${{ secrets.SMOKE_USER_PASSWORD }}
+          HEADLESS: true
+        shell: bash
+        run: |
+          TAGS="${{ inputs.tags }}"
+          if [ -z "$TAGS" ]; then
+            TAGS="${{ steps.profile.outputs.tags }}"
+          fi
+
+          mvn -B test \
+            -P"${{ steps.profile.outputs.profile }}" \
+            -Dtest.groups="${{ steps.profile.outputs.groups }}" \
+            -Dcucumber.filter.tags="$TAGS"
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Milestone Master Test Run"
+            echo ""
+            echo "- Environment: ${{ inputs.environment || github.event.client_payload.environment || 'qa3' }}"
+            echo "- Maven profile: ${{ steps.profile.outputs.profile }}"
+            echo "- JUnit groups: ${{ steps.profile.outputs.groups }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Surefire reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+
+      - name: Upload Allure results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-results
+          path: target/allure-results/
+          if-no-files-found: ignore
+
+      - name: Upload Playwright failure artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: |
+            target/playwright-screenshots/
+            target/playwright-traces/
+            target/playwright-videos/
+          if-no-files-found: ignore
